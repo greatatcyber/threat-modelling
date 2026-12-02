@@ -667,10 +667,21 @@ const ASSESS_OPTIONS = ['Adequate', 'Insufficient', 'Clarification requested'];
 const COVERAGE_STYLES = [
   ['Mitigated', 'FFC9EBD6', 'FF14532D'],
   ['Partially mitigated', 'FFFDE7B5', 'FF7C4A03'],
+  ['Planned', 'FFFEF3C7', 'FF7C4A03'],
   ['Gap', 'FFF6C9C9', 'FF7F1D1D'],
-  ['Detection only', 'FFDCE6F2', 'FF16335A'],
+  ['N/A', 'FFEDEFF2', 'FF4B5563'],
+  ['Awaiting answers', 'FFFFF6D5', 'FF7C4A03'],
+  ['Detected', 'FFC9EBD6', 'FF14532D'],
+  ['Detection required', 'FFDCE6F2', 'FF16335A'],
+  ['Not required (decision)', 'FFEDEFF2', 'FF4B5563'],
   ['Not selected', 'FFE5E7EB', 'FF6B7280']
 ];
+// SOC Detection Requirements: rule-build status the SOC records, and the consultant's override
+const SOC_STATUS_OPTIONS = ['Not started', 'In development', 'Deployed', 'Tested'];
+const DECISION_OPTIONS = ['Auto', 'Required', 'Not required'];
+const COVERAGE_ORDER = ['Mitigated', 'Partially mitigated', 'Planned', 'Gap', 'N/A', 'Awaiting answers',
+  'Detected', 'Detection required', 'Not required (decision)'];
+const SOC_FILL = 'FFE2F3EA';
 const TACTIC_ORDER = ['Reconnaissance', 'Resource Development', 'Initial Access', 'Execution', 'Persistence',
   'Privilege Escalation', 'Stealth', 'Defense Impairment', 'Defense Evasion', 'Credential Access', 'Discovery',
   'Lateral Movement', 'Collection', 'Command and Control', 'Exfiltration', 'Impact'];
@@ -756,7 +767,20 @@ function buildExportModel() {
   const tactics = TACTIC_ORDER.filter(x => tacticsPresent.has(x))
     .concat(Array.from(tacticsPresent).filter(x => !TACTIC_ORDER.includes(x)).sort());
 
-  return { selectedNames, selectedIds, coverageNames, guidance, mitigationIds, legacy, tactics };
+  // SOC Detection Requirements lists every selected technique, so rows never move when answers change.
+  // Techniques with no MITRE mitigation come first (always need detection), then those with mitigations
+  // (need detection only while the supplier's answers leave them as a Gap). Each part is grouped by tactic.
+  const tacticRank = n => { const i = TACTIC_ORDER.indexOf(TECHNIQUES[n].tactics[0]); return i < 0 ? 99 : i; };
+  const byTactic = (a, b) => tacticRank(a) - tacticRank(b) || a.localeCompare(b);
+  const hasMitigation = n => (MAPPINGS[TECHNIQUES[n].id] || []).length > 0;
+  const detectionNames = selectedNames.filter(n => !hasMitigation(n)).sort(byTactic);
+  const socNames = detectionNames.concat(selectedNames.filter(hasMitigation).sort(byTactic));
+
+  // Row of each technique on Technique Coverage (header in row 1) — fixed here so other sheets can reference it
+  const covRowOf = {};
+  coverageNames.forEach((name, i) => { covRowOf[TECHNIQUES[name].id] = i + 2; });
+
+  return { selectedNames, selectedIds, coverageNames, guidance, mitigationIds, legacy, tactics, detectionNames, socNames, covRowOf };
 }
 
 function addGuidanceSheet(wb, model) {
@@ -795,12 +819,18 @@ function addGuidanceSheet(wb, model) {
   kv('Architecture Diagram', 'Add an up-to-date architecture diagram of the in-scope system to the Architecture Diagram sheet (paste or insert it over the grey box).');
   kv('1. Mitigation Responses', 'Complete one row per control. Fill in every yellow cell. Read column C ("What this control means") first.');
   kv('2. Technique Guidance', 'Reference only, selected techniques only. Shows, for each control, exactly how MITRE says it applies to each technique. Filter by Mitigation ID to see what your answer needs to cover.');
-  kv('3. Technique Coverage', 'Calculated automatically from your answers. Do not edit. Lists every ATT&CK technique; the "Selected in tool" column shows Yes if it was selected for this threat model and No if it was not. Only selected techniques count in the Summary.');
+  kv('3. Technique Coverage', 'Calculated automatically from your answers. Do not edit. Lists every ATT&CK technique; the "Selected in tool" column shows Yes if it was selected for this threat model and No if it was not. ' +
+     'A technique is only rated Mitigated when ALL of its controls are Implemented or Not applicable, so answer every control row. Only selected techniques count in the Summary.');
   kv('4. Return', 'Return the completed workbook to the Security Consultant. Purple cells are completed by the consultant during review.');
 
   sec('About the MITRE guidance text');
   kv('Current operating systems', 'Some MITRE guidance refers to retired operating systems and tools (for example Windows 10, Windows Server 2012, EMET). ' +
      'We have updated that text to the current baseline: ' + OS_BASELINE + ' Updated text is shaded light blue; the Legacy Updates sheet lists every change.');
+  kv('SOC Detection Requirements', 'For the Security Operations Centre and the consultant, not the supplier. Lists every selected technique. "Rule outcome (auto)" works out whether a SOC detection rule is needed from ALL of the technique\'s controls: ' +
+     `the ${model.detectionNames.length} techniques with no preventive mitigation in MITRE ATT&CK always need one; otherwise one is needed unless every control is Implemented or Not applicable — ` +
+     '"partial control coverage" (some controls in place), "temporary coverage" (only Planned controls outstanding) or "mitigation gap" (nothing in place). ' +
+     'While any of a technique\'s controls has no Status yet it shows "Pending – awaiting supplier answers". This updates as Mitigation Responses are completed. ' +
+     'The consultant can override it ("Required" / "Not required", with a reason); "Detection required?" is the final answer. The SOC records progress in the green cells.');
   kv('Unsupported systems', 'If any part of your system runs an operating system outside this baseline, say so in the relevant answer and give the upgrade date.');
 
   sec('Response status — choose one');
@@ -827,6 +857,7 @@ function addGuidanceSheet(wb, model) {
   sec('Colour key');
   kv('Yellow cells', 'Supplier to complete.', XL.supplier);
   kv('Purple cells', 'Security Consultant to complete during review.', XL.consultant);
+  kv('Green cells', 'Security Operations Centre to complete (SOC Detection Requirements sheet).', SOC_FILL);
   kv('Light blue cells', 'MITRE text updated for current operating systems (hover for the original wording).', XL.updated);
   kv('Grey / white cells', 'Reference information or calculated — do not edit.');
 
@@ -952,6 +983,121 @@ function addResponsesSheet(wb, model) {
   return { first, last };
 }
 
+// Row range of the SOC sheet is fixed by the model, so Coverage can reference it before the sheet is built
+function socRange(model) {
+  return { first: 2, last: 2 + Math.max(model.socNames.length, 1) - 1 };
+}
+
+// SOC Detection Requirements: every selected technique.
+//  G  Rule outcome (auto)  — taken from the technique's rating on Technique Coverage (same rules, one place):
+//        Mitigated -> "No – mitigated", N/A -> "No – N/A", Partially mitigated -> "Yes – partial control coverage",
+//        Planned -> "Yes – temporary coverage", Gap -> "Yes – mitigation gap", Awaiting answers -> "Pending – …";
+//        no MITRE mitigation -> "Yes – no MITRE mitigation".
+//  H  Consultant decision  — Auto (default) / Required / Not required, with a reason in I.
+//  J  Detection required?  — the consultant's decision where set, otherwise the auto outcome.
+// Rows are fixed so the SOC's own entries never shift when supplier answers change. Column G reads
+// Technique Coverage's rating; that rating only reads SOC input cells (ID, decision, rule status), so
+// there is no circular reference.
+const SOC_REQ = { none: 'Yes – no MITRE mitigation', gap: 'Yes – mitigation gap', partial: 'Yes – partial control coverage',
+                  temporary: 'Yes – temporary coverage', mitigated: 'No – mitigated', na: 'No – N/A',
+                  pending: 'Pending – awaiting supplier answers',
+                  decidedYes: 'Yes – consultant decision', decidedNo: 'No – consultant decision' };
+
+function addSocSheet(wb, model) {
+  const ws = wb.addWorksheet('SOC Detection Requirements', { views: [{ state: 'frozen', xSplit: 2, ySplit: 1 }], properties: { tabColor: { argb: 'FF2E7D4F' } } });
+  setHeader(ws, 1, [
+    ['Technique ID', 11], ['Technique', 30], ['Tactics', 20], ['Platforms in scope', 20], ['What the technique is (MITRE)', 60],
+    ['MITRE mitigations', 18], ['Rule outcome (auto)', 20], ['Consultant decision', 13], ['Decision reason', 28], ['Detection required?', 20],
+    ['Detection rule status', 16], ['Rule / use-case reference', 22], ['Log / data source', 24], ['Owner', 16], ['Target date', 13], ['Notes', 34]
+  ], XL.teal, 36);
+  for (let c = 8; c <= 9; c++) ws.getCell(1, c).fill = solid(XL.purple);
+  ws.getCell(1, 10).fill = solid(XL.navy);
+  for (let c = 11; c <= 16; c++) ws.getCell(1, c).fill = solid('FF2E7D4F');
+  const { first, last } = socRange(model);
+  const TC = "'Technique Coverage'";
+  const outcomeFromCoverage = covCell =>
+    `IF(${covCell}="Mitigated","${SOC_REQ.mitigated}",IF(${covCell}="N/A","${SOC_REQ.na}",` +
+    `IF(${covCell}="Partially mitigated","${SOC_REQ.partial}",IF(${covCell}="Planned","${SOC_REQ.temporary}",` +
+    `IF(${covCell}="Gap","${SOC_REQ.gap}","${SOC_REQ.pending}")))))`;
+  let prevKey = null, band = false;
+  model.socNames.forEach((name, i) => {
+    const row = first + i;
+    const t = TECHNIQUES[name];
+    const mits = Array.from(new Set((MAPPINGS[t.id] || []).map(m => m[0]))).sort();
+    const key = (mits.length ? 'm' : 'n') + t.tactics[0];
+    if (key !== prevKey) { band = !band; prevKey = key; }   // shade alternate tactic groups
+    const stripe = !band;
+    const inScope = t.platforms.filter(p => state.selectedPlatforms.has(p));
+    const summary = (t.description || '').split(/\n\s*\n/)[0];
+    const outcome = mits.length ? { formula: outcomeFromCoverage(`${TC}!$N$${model.covRowOf[t.id]}`) } : SOC_REQ.none;
+    const vals = [null, name, t.tactics.join(', '), (inScope.length ? inScope : t.platforms).join(', '), summary,
+      mits.length ? mits.join(', ') : 'None in MITRE', outcome];
+    vals.forEach((v, j) => {
+      const c = ws.getCell(row, j + 1);
+      if (v !== null) c.value = v;
+      bodyCell(c, { bold: j === 1, stripe });
+    });
+    linkCell(ws.getCell(row, 1), t.id, t.url);
+    // Consultant decision + reason (purple)
+    const h = ws.getCell(row, 8); h.value = 'Auto'; bodyCell(h, { color: XL.blueText }); h.fill = solid(XL.consultant);
+    const iCell = ws.getCell(row, 9); bodyCell(iCell, { color: XL.blueText }); iCell.fill = solid(XL.consultant);
+    // Final answer
+    const j = ws.getCell(row, 10);
+    j.value = { formula: `IF(H${row}="Required","${SOC_REQ.decidedYes}",IF(H${row}="Not required","${SOC_REQ.decidedNo}",G${row}))` };
+    bodyCell(j, { bold: true, stripe });
+    // SOC fields (green)
+    for (let col = 11; col <= 16; col++) {
+      const cell = ws.getCell(row, col);
+      bodyCell(cell, { color: XL.blueText });
+      cell.fill = solid(SOC_FILL);
+    }
+    ws.getCell(row, 15).numFmt = 'dd/mm/yyyy';
+  });
+  ws.dataValidations.add(`H${first}:H${last}`, { type: 'list', allowBlank: true, formulae: ['"' + DECISION_OPTIONS.join(',') + '"'],
+    showErrorMessage: true, errorTitle: 'Consultant decision', error: 'Choose Auto, Required or Not required.' });
+  ws.dataValidations.add(`K${first}:K${last}`, { type: 'list', allowBlank: true, formulae: ['"' + SOC_STATUS_OPTIONS.join(',') + '"'],
+    showErrorMessage: true, errorTitle: 'Detection rule status', error: 'Choose a status from the list.' });
+  ws.dataValidations.add(`O${first}:O${last}`, { type: 'date', operator: 'greaterThan', allowBlank: true,
+    formulae: [new Date(2020, 0, 1)], showErrorMessage: true, errorTitle: 'Target date', error: 'Enter a date.' });
+  ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: last, column: 16 } };
+
+  // Colour the auto outcome and the final answer the same way
+  ['G', 'J'].forEach(col => {
+    const rng = `${col}${first}:${col}${last}`, c0 = `${col}${first}`;
+    cfExpr(ws, rng, `${c0}="${SOC_REQ.gap}"`, 'FFF6C9C9', 'FF7F1D1D');
+    cfExpr(ws, rng, `${c0}="${SOC_REQ.partial}"`, 'FFFDE7B5', 'FF7C4A03');
+    cfExpr(ws, rng, `${c0}="${SOC_REQ.temporary}"`, 'FFFEF3C7', 'FF7C4A03');
+    cfExpr(ws, rng, `${c0}="${SOC_REQ.none}"`, 'FFDCE6F2', 'FF16335A');
+    cfExpr(ws, rng, `${c0}="${SOC_REQ.decidedYes}"`, 'FFEFE6F7', 'FF5B2A86');
+    cfExpr(ws, rng, `${c0}="${SOC_REQ.pending}"`, 'FFFFF6D5', 'FF7C4A03', false);
+  });
+  // Fade rows that need no detection
+  ws.addConditionalFormatting({ ref: `A${first}:G${last}`, rules: [{ type: 'expression', formulae: [`LEFT($J${first},2)="No"`],
+    style: { font: { color: { argb: 'FF9CA3AF' }, italic: true } } }] });
+  ws.addConditionalFormatting({ ref: `J${first}:J${last}`, rules: [{ type: 'expression', formulae: [`LEFT($J${first},2)="No"`],
+    style: { font: { color: { argb: 'FF9CA3AF' }, italic: true } } }] });
+  cfExpr(ws, `K${first}:K${last}`, `OR(K${first}="Deployed",K${first}="Tested")`, 'FFC9EBD6', 'FF14532D');
+  cfExpr(ws, `K${first}:K${last}`, `K${first}="In development"`, 'FFFDE7B5', 'FF7C4A03');
+  // Required cells: reason for any override; SOC status where needed; rule ref once deployed/tested; owner and date while in progress
+  cfExpr(ws, `I${first}:I${last}`, `AND(OR($H${first}="Required",$H${first}="Not required"),I${first}="")`, 'FFF6C9C9');
+  cfExpr(ws, `K${first}:K${last}`, `AND(LEFT($J${first},3)="Yes",K${first}="")`, 'FFFBE3E3');
+  cfExpr(ws, `L${first}:L${last}`, `AND(LEFT($J${first},3)="Yes",OR($K${first}="Deployed",$K${first}="Tested"),L${first}="")`, 'FFF6C9C9');
+  ['N', 'O'].forEach(col => cfExpr(ws, `${col}${first}:${col}${last}`,
+    `AND(LEFT($J${first},3)="Yes",OR($K${first}="Not started",$K${first}="In development"),${col}${first}="")`, 'FFF6C9C9'));
+
+  ws.mergeCells(last + 2, 1, last + 2, 10);
+  const n = ws.getCell(last + 2, 1);
+  n.value = '"Rule outcome (auto)" follows the technique\'s rating on Technique Coverage, which looks at ALL of the technique\'s controls in Mitigation Responses: ' +
+    '"No – mitigated" only when every control is Implemented or Not applicable; "Yes – temporary coverage" when the only shortfalls are Planned controls; ' +
+    '"Yes – mitigation gap" when no control is even partly in place; "Yes – partial control coverage" when some protection exists but not all of it; ' +
+    '"Pending" while any of the technique\'s controls has no Status yet; "No – N/A" when every control is Not applicable. ' +
+    'Techniques with no MITRE mitigation always need detection. The consultant can override with "Required" or "Not required" (give a reason). ' +
+    '"Detection required?" is the final answer — filter it to "Yes" for the SOC work list. Use the ATT&CK link in column A for MITRE\'s detection guidance.';
+  n.font = xfont({ italic: true, size: 9, color: { argb: XL.muted } });
+  n.alignment = WRAP_TOP;
+  ws.getRow(last + 2).height = 54;
+}
+
 function addTechniqueGuidanceSheet(wb, model) {
   const ws = wb.addWorksheet('Technique Guidance', { views: [{ state: 'frozen', ySplit: 1 }], properties: { tabColor: { argb: XL.grey } } });
   setHeader(ws, 1, [['Mitigation ID', 11], ['Control', 26], ['Technique ID', 11], ['Technique', 34], ['Tactics', 24],
@@ -975,17 +1121,41 @@ function addTechniqueGuidanceSheet(wb, model) {
   ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: Math.max(model.guidance.length + 1, 2), column: 6 } };
 }
 
-function addCoverageSheet(wb, model, resp) {
+// Technique Coverage: counts the state of every control linked to each technique, then rates it.
+// Control states (from Mitigation Responses status E and consultant assessment K):
+//   In place      Implemented, not assessed Insufficient
+//   N/A           Not applicable, not assessed Insufficient
+//   Partly        Partially implemented, or Implemented but assessed Insufficient
+//   Planned       Planned
+//   Not in place  Not implemented, Risk acceptance requested, or Not applicable assessed Insufficient
+//   Unanswered    no status yet
+// Rating (first match wins):
+//   no MITRE mitigation                                  -> detection-based (see detExpr)
+//   any control unanswered (empty Status)                -> Awaiting answers
+//   every control In place or N/A (at least one In place)-> Mitigated      (all N/A -> N/A)
+//   only shortfalls are Planned                          -> Planned
+//   no control In place or Partly in place               -> Gap
+//   otherwise                                            -> Partially mitigated
+function addCoverageSheet(wb, model, resp, det) {
   const ws = wb.addWorksheet('Technique Coverage', { views: [{ state: 'frozen', xSplit: 2, ySplit: 1 }], properties: { tabColor: { argb: XL.teal } } });
   setHeader(ws, 1, [['Technique ID', 11], ['Technique', 34], ['Tactics', 26], ['Platforms', 26], ['Mitigations', 30],
-    ['Selected in tool', 10], ['No. of controls', 10], ['Controls accepted', 10],
-    ['Controls partial / planned / insufficient', 14], ['Coverage', 18]], XL.teal, 44);
+    ['Selected in tool', 10], ['No. of controls', 9], ['In place', 9], ['N/A', 9], ['Partly in place', 9],
+    ['Planned', 9], ['Not in place', 9], ['Unanswered', 11], ['Coverage', 20]], XL.teal, 44);
   const R = "'Mitigation Responses'";
   const A_ = `${R}!$A$${resp.first}:$A$${resp.last}`, E_ = `${R}!$E$${resp.first}:$E$${resp.last}`, K_ = `${R}!$K$${resp.first}:$K$${resp.last}`;
+  // Techniques with no mitigations take their coverage from the SOC Detection Requirements sheet (input cells only)
+  const D = "'SOC Detection Requirements'";
+  const DA = `${D}!$A$${det.first}:$A$${det.last}`, DH = `${D}!$H$${det.first}:$H$${det.last}`, DK = `${D}!$K$${det.first}:$K$${det.last}`;
+  const detExpr = row => {
+    const m = `MATCH(A${row},${DA},0)`;
+    return `IF(ISNA(${m}),"Detection required",IF(INDEX(${DH},${m})="Not required","Not required (decision)",` +
+      `IF(OR(INDEX(${DK},${m})="Deployed",INDEX(${DK},${m})="Tested"),"Detected","Detection required")))`;
+  };
+  const count = (row, cond) => ({ formula: `IF(E${row}="",0,SUMPRODUCT(ISNUMBER(SEARCH(${A_},E${row}))*${cond}))` });
 
-  model.coverageNames.forEach((name, i) => {
-    const row = i + 2;
+  model.coverageNames.forEach(name => {
     const t = TECHNIQUES[name];
+    const row = model.covRowOf[t.id];
     const stripe = row % 2 === 1;
     const mits = Array.from(new Set((MAPPINGS[t.id] || []).map(m => m[0]))).sort();
     const selected = model.selectedIds.has(t.id);
@@ -993,9 +1163,16 @@ function addCoverageSheet(wb, model, resp) {
       null, name, t.tactics.join(', '), t.platforms.join(', '), mits.join(', '),
       selected ? 'Yes' : 'No',
       { formula: `IF(E${row}="",0,LEN(E${row})-LEN(SUBSTITUTE(E${row},",",""))+1)` },
-      { formula: `IF(E${row}="",0,SUMPRODUCT(ISNUMBER(SEARCH(${A_},E${row}))*(${E_}="Implemented")*(${K_}<>"Insufficient")))` },
-      { formula: `IF(E${row}="",0,SUMPRODUCT(ISNUMBER(SEARCH(${A_},E${row}))*((${E_}="Partially implemented")+(${E_}="Planned")+((${E_}="Implemented")*(${K_}="Insufficient")))))` },
-      { formula: `IF(F${row}="No","Not selected",IF(G${row}=0,"Detection only",IF(H${row}>0,"Mitigated",IF(I${row}>0,"Partially mitigated","Gap"))))` }
+      count(row, `(${E_}="Implemented")*(${K_}<>"Insufficient")`),
+      count(row, `(${E_}="Not applicable")*(${K_}<>"Insufficient")`),
+      count(row, `((${E_}="Partially implemented")+((${E_}="Implemented")*(${K_}="Insufficient")))`),
+      count(row, `(${E_}="Planned")`),
+      count(row, `((${E_}="Not implemented")+(${E_}="Risk acceptance requested")+((${E_}="Not applicable")*(${K_}="Insufficient")))`),
+      { formula: `MAX(0,G${row}-SUM(H${row}:L${row}))` },
+      { formula: `IF(F${row}="No","Not selected",IF(G${row}=0,${detExpr(row)},` +
+          `IF(M${row}>0,"Awaiting answers",` +
+          `IF(H${row}+I${row}=G${row},IF(H${row}>0,"Mitigated","N/A"),` +
+          `IF(J${row}+L${row}+M${row}=0,"Planned",IF(H${row}+J${row}=0,"Gap","Partially mitigated"))))))` }
     ];
     vals.forEach((v, j) => {
       const c = ws.getCell(row, j + 1);
@@ -1007,21 +1184,31 @@ function addCoverageSheet(wb, model, resp) {
   });
 
   const tl = Math.max(model.coverageNames.length + 1, 2);
-  ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: tl, column: 10 } };
-  COVERAGE_STYLES.forEach(([txt, bg, fg]) => cfExpr(ws, `J2:J${tl}`, `J2="${txt}"`, bg, fg));
+  ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: tl, column: 14 } };
+  COVERAGE_STYLES.forEach(([txt, bg, fg]) => cfExpr(ws, `N2:N${tl}`, `N2="${txt}"`, bg, fg));
   cfExpr(ws, `F2:F${tl}`, 'F2="Yes"', 'FFC9EBD6', 'FF14532D');
   cfExpr(ws, `F2:F${tl}`, 'F2="No"', 'FFE5E7EB', 'FF6B7280');
   ws.addConditionalFormatting({ ref: `A2:E${tl}`, rules: [{ type: 'expression', formulae: ['$F2="No"'],
     style: { font: { color: { argb: 'FF9CA3AF' }, italic: true } } }] });
+  ws.mergeCells(tl + 2, 1, tl + 2, 14);
+  const n = ws.getCell(tl + 2, 1);
+  n.value = 'Coverage looks at ALL of a technique\'s controls (columns H–M count them from Mitigation Responses). Mitigated = every control Implemented or Not applicable. ' +
+    'Planned = the only shortfalls are Planned controls. Gap = no control even partly in place. Partially mitigated = some protection but not all. ' +
+    'Awaiting answers = at least one of the technique\'s controls has no Status yet (checked first). N/A = every control Not applicable. An answer the consultant assesses Insufficient does not count as in place.';
+  n.font = xfont({ italic: true, size: 9, color: { argb: XL.muted } });
+  n.alignment = WRAP_TOP;
+  ws.getRow(tl + 2).height = 40;
   return { tl };
 }
 
-function fillSummarySheet(ws, model, resp, cov) {
-  sheetTitle(ws, 'Threat Model Response Summary', 'All figures calculate from the Mitigation Responses sheet.');
-  [30, 13, 13, 13, 13, 13, 13].forEach((w, i) => ws.getColumn(i + 1).width = w);
+function fillSummarySheet(ws, model, resp, cov, det) {
+  sheetTitle(ws, 'Threat Model Response Summary', 'All figures calculate from the Mitigation Responses and SOC Detection Requirements sheets.');
+  [38, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11].forEach((w, i) => ws.getColumn(i + 1).width = w);
+  const DR = "'SOC Detection Requirements'";
+  const DJ_ = `${DR}!$J$${det.first}:$J$${det.last}`, DK_ = `${DR}!$K$${det.first}:$K$${det.last}`;
   const R = "'Mitigation Responses'", TC = "'Technique Coverage'";
   const E_ = `${R}!$E$${resp.first}:$E$${resp.last}`, K_ = `${R}!$K$${resp.first}:$K$${resp.last}`;
-  const covJ = `${TC}!$J$2:$J$${cov.tl}`, covF = `${TC}!$F$2:$F$${cov.tl}`, covC = `${TC}!$C$2:$C$${cov.tl}`;
+  const covJ = `${TC}!$N$2:$N$${cov.tl}`, covF = `${TC}!$F$2:$F$${cov.tl}`, covC = `${TC}!$C$2:$C$${cov.tl}`;
 
   const subhead = (row, labels, fillArgb) => {
     labels.forEach((l, j) => {
@@ -1058,31 +1245,50 @@ function fillSummarySheet(ws, model, resp, cov) {
   ASSESS_OPTIONS.forEach(a => { line(r, [a, f(`COUNTIF(${K_},A${r})`)]); r++; });
   line(r, ['Not yet reviewed (answered)', f(`COUNTIFS(${E_},"<>",${K_},"")`)]); r += 2;
 
+  subhead(r, ['SOC detection requirements', 'Techniques'], 'FF2E7D4F'); r++;
+  const q0 = r;
+  [['No MITRE mitigation', SOC_REQ.none], ['Mitigation gap', SOC_REQ.gap], ['Partial control coverage', SOC_REQ.partial],
+   ['Temporary coverage (control planned)', SOC_REQ.temporary], ['Required by consultant decision', SOC_REQ.decidedYes]]
+    .forEach(([label, v]) => { line(r, [label, f(`COUNTIF(${DJ_},"${v}")`)]); r++; });
+  line(r, ['Total needing SOC detection', f(`SUM(B${q0}:B${r - 1})`)]);
+  ws.getCell(r, 2).font = xfont({ bold: true });
+  const reqTotal = r; r++;
+  [['Not needed — mitigated', SOC_REQ.mitigated], ['Not needed — N/A', SOC_REQ.na], ['Not needed — consultant decision', SOC_REQ.decidedNo]]
+    .forEach(([label, v]) => { line(r, [label, f(`COUNTIF(${DJ_},"${v}")`)]); r++; });
+  line(r, ['Pending — awaiting supplier answers', f(`COUNTIF(${DJ_},"Pending*")`)]); r += 2;
+
+  subhead(r, ['SOC rule status (where needed)', 'Techniques', '% of needed'], 'FF2E7D4F'); r++;
+  SOC_STATUS_OPTIONS.forEach(st => { line(r, [st, f(`COUNTIFS(${DJ_},"Yes*",${DK_},A${r})`), f(`IF($B$${reqTotal}=0,0,B${r}/$B$${reqTotal})`)], true); r++; });
+  line(r, ['Status not set', f(`COUNTIFS(${DJ_},"Yes*",${DK_},"")`), f(`IF($B$${reqTotal}=0,0,B${r}/$B$${reqTotal})`)], true); r++;
+  r++;
+
   subhead(r, ['Technique coverage', 'Techniques', '% of techniques'], XL.navy); r++;
-  const c0 = r, cTotal = c0 + 4;
-  ['Mitigated', 'Partially mitigated', 'Gap', 'Detection only'].forEach(st => {
+  const c0 = r, cTotal = c0 + COVERAGE_ORDER.length;
+  COVERAGE_ORDER.forEach(st => {
     line(r, [st, f(`COUNTIFS(${covJ},A${r},${covF},"Yes")`), f(`IF($B$${cTotal}=0,0,B${r}/$B$${cTotal})`)], true); r++;
   });
   line(r, ['Total selected techniques', f(`SUM(B${c0}:B${r - 1})`), f(`SUM(C${c0}:C${r - 1})`)], true); r++;
   line(r, ['Not selected (excluded)', f(`COUNTIF(${covF},"No")`), '']); r += 2;
 
-  subhead(r, ['Coverage by tactic', 'Mitigated', 'Partially mitigated', 'Gap', 'Detection only', 'Total'], XL.navy); r++;
+  subhead(r, ['Coverage by tactic', ...COVERAGE_ORDER, 'Total'], XL.navy); r++;
   model.tactics.forEach(tac => {
     const vals = [tac];
-    ['Mitigated', 'Partially mitigated', 'Gap', 'Detection only'].forEach(st =>
+    COVERAGE_ORDER.forEach(st =>
       vals.push(f(`COUNTIFS(${covC},"*"&$A${r}&"*",${covJ},"${st}")`)));
     vals.push(f(`COUNTIFS(${covC},"*"&$A${r}&"*",${covF},"Yes")`));
     line(r, vals);
     r++;
   });
-  ws.mergeCells(r + 1, 1, r + 1, 7);
+  ws.mergeCells(r + 1, 1, r + 1, 11);
   const note = ws.getCell(r + 1, 1);
   note.value = 'Note: a technique can belong to more than one tactic, so tactic totals add up to more than the technique total. ' +
-    'Only techniques selected in the tool are counted. "Mitigated" means at least one relevant control is Implemented and not assessed Insufficient. ' +
-    '"Detection only" means MITRE lists no preventive control for the technique — the supplier should describe how they would detect it.';
+    'Only techniques selected in the tool are counted. Coverage looks at ALL of a technique\'s controls: "Mitigated" = every control Implemented or Not applicable; ' +
+    '"Partially mitigated" = some protection but not all; "Planned" = only Planned controls outstanding; "Gap" = no control even partly in place; ' +
+    '"Awaiting answers" = at least one control has no Status yet. Techniques with no MITRE mitigation are rated from the SOC sheet: "Detected" once the SOC rule is Deployed or Tested, ' +
+    '"Not required (decision)" where the consultant decided no rule is needed, otherwise "Detection required".';
   note.font = xfont({ italic: true, size: 9, color: { argb: XL.muted } });
   note.alignment = WRAP_TOP;
-  ws.getRow(r + 1).height = 40;
+  ws.getRow(r + 1).height = 54;
 }
 
 function addLegacySheet(wb, model) {
@@ -1138,10 +1344,12 @@ async function buildWorkbook() {
   addProjectSheet(wb, project, model);
   addArchitectureSheet(wb);
   const resp = addResponsesSheet(wb, model);
+  const det = socRange(model);
+  addSocSheet(wb, model);   // next to Mitigation Responses; uses Technique Coverage row numbers fixed in the model
   addTechniqueGuidanceSheet(wb, model);
-  const cov = addCoverageSheet(wb, model, resp);
+  const cov = addCoverageSheet(wb, model, resp, det);
   addLegacySheet(wb, model);
-  fillSummarySheet(summary, model, resp, cov);
+  fillSummarySheet(summary, model, resp, cov, det);
 
   return wb;
 }
